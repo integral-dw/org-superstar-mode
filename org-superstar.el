@@ -71,10 +71,16 @@
 
 ;;; Code:
 
-(require 'org-element)
-(require 'wid-edit)
+(require 'org-list)
 
+(declare-function org-at-heading-p "org" (&optional invisible-not-ok))
+(declare-function org-entry-properties "org" (&optional epom which))
 (declare-function org-indent-mode "org-indent" (arg))
+(declare-function widget-put "widget" (widget property value))
+(declare-function widget-value "wid-edit" (widget))
+(declare-function widget-value-set "wid-edit" (widget value))
+(defvar org-hide-leading-stars)
+(defvar org-odd-levels-only)
 (defvar org-inlinetask-show-first-star)
 (defvar org-indent-inlinetask-first-star)
 (defvar org-indent-mode)
