@@ -1090,6 +1090,15 @@ last regexp.  If there is no SUBEXPth pair, do nothing."
   "Enable invisibility caused by Org Superstar."
   (add-to-invisibility-spec '(org-superstar-hide)))
 
+(defun org-superstar--needs-invisibility-p ()
+  "Return non-nil if current configuration hides stars or bullets."
+  (or org-superstar-remove-leading-stars
+      (eq org-superstar-special-todo-items 'hide)
+      (memq nil org-superstar-headline-bullets-list)))
+
+(defvar-local org-superstar--set-disable-point-adjustment nil
+  "Non-nil when `org-superstar-mode' locally set `global-disable-point-adjustment'.")
+
 (defun org-superstar--unprettify-hbullets ()
   "Revert visual tweaks made to header bullets in current buffer."
   (save-excursion
@@ -1145,7 +1154,6 @@ cleanup routines."
   (when font-lock-mode
     (save-restriction
       (widen)
-      (font-lock-ensure)
       (font-lock-flush))))
 
 ;;; Mode commands
@@ -1169,13 +1177,23 @@ cleanup routines."
     (font-lock-add-keywords nil org-superstar--font-lock-keywords
                             'append)
     (org-superstar--fontify-buffer)
-    (org-superstar--invisibility-on)
     (org-superstar--prettify-indent)
-    (when org-superstar-remove-leading-stars
-      ;; perhaps no longer necessary
-      (setq-local global-disable-point-adjustment t))
-    (add-hook 'pre-command-hook #'org-superstar--invisibility-off nil t)
-    (add-hook 'post-command-hook #'org-superstar--invisibility-on nil t))
+    (if org-superstar-remove-leading-stars
+        (progn
+          ;; perhaps no longer necessary
+          (setq-local global-disable-point-adjustment t)
+          (setq org-superstar--set-disable-point-adjustment t))
+      (when org-superstar--set-disable-point-adjustment
+        (kill-local-variable 'global-disable-point-adjustment)
+        (kill-local-variable 'org-superstar--set-disable-point-adjustment)))
+    (if (org-superstar--needs-invisibility-p)
+        (progn
+          (org-superstar--invisibility-on)
+          (add-hook 'pre-command-hook #'org-superstar--invisibility-off nil t)
+          (add-hook 'post-command-hook #'org-superstar--invisibility-on nil t))
+      (org-superstar--invisibility-off)
+      (remove-hook 'pre-command-hook #'org-superstar--invisibility-off t)
+      (remove-hook 'post-command-hook #'org-superstar--invisibility-on t)))
    ;; Clean up and exit.
    (t
     (org-superstar--invisibility-off)
@@ -1186,6 +1204,9 @@ cleanup routines."
     (org-superstar--fontify-buffer)
     (org-superstar--unprettify-indent)
     (kill-local-variable 'org-superstar--section-block-cache)
+    (when org-superstar--set-disable-point-adjustment
+      (kill-local-variable 'global-disable-point-adjustment)
+      (kill-local-variable 'org-superstar--set-disable-point-adjustment))
     (remove-hook 'pre-command-hook #'org-superstar--invisibility-off t)
     (remove-hook 'post-command-hook #'org-superstar--invisibility-on t)
     nil)))
