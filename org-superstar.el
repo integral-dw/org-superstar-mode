@@ -76,6 +76,8 @@
 (declare-function org-at-heading-p "org" (&optional invisible-not-ok))
 (declare-function org-entry-properties "org" (&optional epom which))
 (declare-function org-indent-mode "org-indent" (arg))
+(declare-function outline-next-heading "outline" ())
+(declare-function outline-previous-heading "outline" ())
 (declare-function widget-put "widget" (widget property value))
 (declare-function widget-value "wid-edit" (widget))
 (declare-function widget-value-set "wid-edit" (widget value))
@@ -84,6 +86,8 @@
 (defvar org-inlinetask-show-first-star)
 (defvar org-indent-inlinetask-first-star)
 (defvar org-indent-mode)
+(defvar outline-regexp)
+(defvar outline-search-function)
 
 
 (defgroup org-superstar nil
@@ -568,15 +572,158 @@ The hook functions have access to the same match data as those in
 
 ;;; Predicates
 
+(defvar org-superstar--forbidden-blocks-re-cache nil
+  "Cached (BLOCKS . REGEXP) pair for `org-list-forbidden-blocks'.")
+
+(defvar-local org-superstar--section-block-cache nil
+  "Buffer-local section cache of forbidden plain-list block spans.
+When non-nil, a vector:
+  [TICK PMIN PMAX SEC-BEG SEC-END FORBIDDEN-BLOCKS SPANS]
+where TICK is `buffer-chars-modified-tick', PMIN and PMAX are the
+accessible buffer bounds, SEC-BEG and SEC-END are the section
+bounds, FORBIDDEN-BLOCKS is `org-list-forbidden-blocks', and SPANS
+is nil or a vector of sorted, disjoint (BEG . END) cons cells.")
+
+(defun org-superstar--forbidden-blocks-regexp (forbidden)
+  "Return a regexp matching begin/end markers for FORBIDDEN block types."
+  (let ((cached org-superstar--forbidden-blocks-re-cache))
+    (if (and cached
+             (or (eq (car cached) forbidden)
+                 (equal (car cached) forbidden)))
+        (cdr cached)
+      (let ((re (concat "^[ \t]*#\\+\\(\\(?:begin\\|end\\)_\\)"
+                        (regexp-opt forbidden))))
+        (setq org-superstar--forbidden-blocks-re-cache
+              (cons forbidden re))
+        re))))
+
+(defun org-superstar--heading-prefix-end ()
+  "If the current line is an outline heading, return the end of its prefix."
+  (save-excursion
+    (forward-line 0)
+    (let ((bol (point)))
+      (when (if (bound-and-true-p outline-search-function)
+                (and (funcall outline-search-function
+                              (line-end-position) t)
+                     (= (match-beginning 0) bol))
+              (looking-at outline-regexp))
+        (match-end 0)))))
+
+(defun org-superstar--scan-forbidden-spans (scan-beg scan-end forbidden)
+  "Scan [SCAN-BEG, SCAN-END] for FORBIDDEN block spans.
+Matches the exact `org-between-regexps-p' semantics used by
+`org-in-block-p': case-insensitive `#+begin_<type>' /
+`#+end_<type>' markers, where each matched block spans from the
+beginning of the latest unmatched `#+begin_<type>' line to the end
+of the next `#+end_<type>' marker.  Return nil or a vector of
+sorted, disjoint (BEG . END) cons cells."
+  (when forbidden
+    (let ((case-fold-search t)
+          (re (org-superstar--forbidden-blocks-regexp forbidden))
+          spans)
+      (goto-char scan-beg)
+      (when (re-search-forward re scan-end t)
+        (let ((open-table
+               (mapcar (lambda (name) (cons (regexp-quote name) nil))
+                       forbidden))
+              (found t))
+          (while found
+            (let* ((line-beg (match-beginning 0))
+                   (is-begin (memq (char-after (match-beginning 1))
+                                   '(?b ?B)))
+                   (type-pos (match-end 1))
+                   (next-pos (line-end-position)))
+              (dolist (entry open-table)
+                (goto-char type-pos)
+                (when (and (looking-at (car entry))
+                           (<= (match-end 0) scan-end))
+                  (if is-begin
+                      (setcdr entry line-beg)
+                    (when (cdr entry)
+                      (push (cons (cdr entry) (match-end 0)) spans)
+                      (setcdr entry nil)))))
+              (goto-char (min scan-end (max next-pos (1+ line-beg)))))
+            (setq found (re-search-forward re scan-end t)))))
+      (cond
+       ((null spans) nil)
+       ((null (cdr spans)) (vector (car spans)))
+       (t
+        (setq spans (sort spans (lambda (a b) (< (car a) (car b)))))
+        (let ((merged (list (car spans))))
+          (dolist (span (cdr spans))
+            (let ((prev (car merged)))
+              (if (<= (car span) (cdr prev))
+                  (when (> (cdr span) (cdr prev))
+                    (setcdr prev (cdr span)))
+                (push span merged))))
+          (vconcat (nreverse merged))))))))
+
+(defun org-superstar--pos-in-spans-p (pos spans)
+  "Return non-nil if POS lies inside any half-open [BEG . END) in SPANS."
+  (when spans
+    (let ((lo 0)
+          (hi (1- (length spans)))
+          found)
+      (while (<= lo hi)
+        (let* ((mid (ash (+ lo hi) -1))
+               (span (aref spans mid)))
+          (cond
+           ((< pos (car span)) (setq hi (1- mid)))
+           ((>= pos (cdr span)) (setq lo (1+ mid)))
+           (t (setq found t lo (1+ hi))))))
+      found)))
+
+(defun org-superstar--in-valid-list-context-p ()
+  "Return non-nil if point is outside `org-list-forbidden-blocks'.
+Equivalent to `org-list-in-valid-context-p', using a buffer-local
+section cache to avoid O(N^2) rescanning."
+  (let ((pos (point))
+        (tick (buffer-chars-modified-tick))
+        (pmin (point-min))
+        (pmax (point-max))
+        (forbidden org-list-forbidden-blocks)
+        (cache org-superstar--section-block-cache))
+    (if (and cache
+             (eql (aref cache 0) tick)
+             (eql (aref cache 1) pmin)
+             (eql (aref cache 2) pmax)
+             (<= (aref cache 3) pos)
+             (or (< pos (aref cache 4))
+                 (= (aref cache 4) pmax))
+             (or (eq (aref cache 5) forbidden)
+                 (equal (aref cache 5) forbidden)))
+        (not (org-superstar--pos-in-spans-p pos (aref cache 6)))
+      (save-match-data
+        (save-excursion
+          (let ((case-fold-search t)
+                (heading-end (org-superstar--heading-prefix-end)))
+            (if (and heading-end (< pos heading-end))
+                (org-list-in-valid-context-p)
+              (let* ((lim-up (save-excursion (outline-previous-heading)))
+                     (lim-down (save-excursion (outline-next-heading)))
+                     (scan-beg (or lim-up pmin))
+                     (sec-beg (if lim-up
+                                  (save-excursion
+                                    (goto-char lim-up)
+                                    (or (org-superstar--heading-prefix-end)
+                                        lim-up))
+                                pmin))
+                     (sec-end (or lim-down pmax))
+                     (spans (org-superstar--scan-forbidden-spans
+                             scan-beg sec-end forbidden)))
+                (setq org-superstar--section-block-cache
+                      (vector tick pmin pmax sec-beg sec-end forbidden spans))
+                (not (org-superstar--pos-in-spans-p pos spans))))))))))
+
 (defun org-superstar-plain-list-p ()
   "Return non-nil if the current match is a proper plain list.
 
-This function may be expensive for files with very large plain
-lists; consider using ‘org-superstar-toggle-lightweight-lists’ in
-such cases to avoid slowdown."
+This function caches forbidden block spans per section to avoid
+rescanning the section for every list item; consider using
+‘org-superstar-toggle-lightweight-lists’ if you wish to skip
+context checking altogether."
   (or org-superstar-lightweight-lists
-      (save-match-data
-        (org-list-in-valid-context-p))))
+      (org-superstar--in-valid-list-context-p)))
 
 (defun org-superstar-headline-or-inlinetask-p ()
   "Return t if the current match is a proper headline or inlinetask."
@@ -789,12 +936,15 @@ replaced by their corresponding entry in ‘org-superstar-item-bullet-alist’."
 This function uses ‘org-superstar-plain-list-p’ to avoid
 prettifying bullets in (for example) source blocks."
   (when (org-superstar-plain-list-p)
-    (let ((current-bullet (match-string 1)))
-      (put-text-property (match-beginning 1)
-                         (match-end 1)
+    (let* ((beg (match-beginning 1))
+           (new-bullet (cdr (assq (char-after beg)
+                                  org-superstar-item-bullet-alist))))
+      (put-text-property beg (match-end 1)
                          'display
-                         (org-superstar--ibullet current-bullet))
-    'org-superstar-item)))
+                         (if new-bullet
+                             (string new-bullet)
+                           (match-string 1))))
+    'org-superstar-item))
 
 (defun org-superstar--prettify-obullets ()
   "Prettify ordered list bullets.
@@ -847,9 +997,11 @@ prettifying bullets in (for example) source blocks."
     (let ((star-beg (match-beginning 3))
           (lead-end (if (org-superstar-headline-p)
                         (match-end 2) (match-end 3))))
-      (while (< star-beg lead-end)
-        (compose-region star-beg (setq star-beg (1+ star-beg))
-                        (org-superstar-lbullet)))
+      (when (< star-beg lead-end)
+        (let ((lbullet (org-superstar-lbullet)))
+          (while (< star-beg lead-end)
+            (compose-region star-beg (setq star-beg (1+ star-beg))
+                            lbullet))))
       'org-superstar-leading)))
 
 (defun org-superstar--prettify-first-bullet ()
@@ -874,11 +1026,15 @@ prettifying bullets in (for example) source blocks."
 
 This function will only execute the appropriate hooks for the type of
 heading at point."
-  (cond
-   ((org-superstar-headline-p)
-    (run-hooks 'org-superstar-prettify-headline-hook))
-   ((org-superstar-inlinetask-p)
-    (run-hooks 'org-superstar-prettify-inlinetask-hook)))
+  (when (or org-superstar-prettify-headline-hook
+            org-superstar-prettify-inlinetask-hook)
+    (cond
+     ((and org-superstar-prettify-headline-hook
+           (org-superstar-headline-p))
+      (run-hooks 'org-superstar-prettify-headline-hook))
+     ((and org-superstar-prettify-inlinetask-hook
+           (org-superstar-inlinetask-p))
+      (run-hooks 'org-superstar-prettify-inlinetask-hook))))
   nil)
 
 (defun org-superstar--prettify-indent ()
@@ -956,7 +1112,7 @@ cleanup routines."
   ;; bullets.
   (setq org-superstar--font-lock-keywords
         `(,@(when org-superstar-prettify-item-bullets
-              '(("^[ \t]*?\\(?:\\(?1:[-+]\\)\\|[ \t]\\(?1:\\*\\)\\) "
+              '(("^\\(?:\\(?1:[-+]\\)\\|[ \t]+\\(?1:[-+*]\\)\\) "
                  (1 (org-superstar--prettify-ibullets)))
                 ("^[ \t]*\\(?1:[[:digit:]]+[.)]\\) "
                  (1 (org-superstar--prettify-obullets)))))
@@ -1029,6 +1185,7 @@ cleanup routines."
     (org-superstar--unprettify-hbullets)
     (org-superstar--fontify-buffer)
     (org-superstar--unprettify-indent)
+    (kill-local-variable 'org-superstar--section-block-cache)
     (remove-hook 'pre-command-hook #'org-superstar--invisibility-off t)
     (remove-hook 'post-command-hook #'org-superstar--invisibility-on t)
     nil)))
